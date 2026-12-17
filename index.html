@@ -1,1 +1,216 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#111827">
+  <title>Scanner colis</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, -apple-system, sans-serif; }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; background: #0b1220; color: #f8fafc; }
+    button, input { font: inherit; }
+    .hidden { display: none !important; }
+    .shell { width: min(680px, 100%); margin: 0 auto; padding: max(18px, env(safe-area-inset-top)) 16px max(24px, env(safe-area-inset-bottom)); }
+    h1 { margin: 0 0 16px; font-size: 24px; }
+    .card { background: #111827; border: 1px solid #263449; border-radius: 16px; padding: 16px; margin-bottom: 12px; }
+    .camera { position: relative; overflow: hidden; border-radius: 12px; background: #020617; aspect-ratio: 4 / 3; }
+    video { width: 100%; height: 100%; object-fit: cover; }
+    .viewfinder { position: absolute; inset: 22% 12%; border: 2px solid #34d399; border-radius: 10px; box-shadow: 0 0 0 999px rgba(2,6,23,.28); pointer-events: none; }
+    .row { display: grid; grid-template-columns: 1fr auto; gap: 8px; }
+    .actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
+    input { width: 100%; min-height: 48px; border: 1px solid #475569; border-radius: 10px; background: #020617; color: white; padding: 10px 12px; }
+    button { min-height: 48px; border: 0; border-radius: 10px; background: #10b981; color: #052e20; font-weight: 800; padding: 10px 14px; }
+    button.secondary { background: #334155; color: white; }
+    button.danger { background: #991b1b; color: white; }
+    .status { min-height: 24px; margin: 8px 0 0; color: #a7f3d0; }
+    .auth { max-width: 390px; margin: 18vh auto 0; }
+    .auth input { text-align: center; letter-spacing: 8px; font-size: 20px; }
+    .auth button { width: 100%; margin-top: 10px; }
+    .entry { display: flex; justify-content: space-between; gap: 12px; padding: 12px 0; border-bottom: 1px solid #263449; }
+    .entry:last-child { border-bottom: 0; }
+    .code { font-weight: 800; overflow-wrap: anywhere; }
+    .time { color: #94a3b8; font-size: 13px; white-space: nowrap; }
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <section id="auth" class="card auth">
+      <h1 id="authTitle">Accès au scanner</h1>
+      <input id="pin" type="password" inputmode="numeric" autocomplete="new-password" maxlength="8" placeholder="Code PIN">
+      <button id="pinButton">Déverrouiller</button>
+      <p id="authStatus" class="status"></p>
+    </section>
 
+    <section id="app" class="hidden">
+      <h1>Scanner de colis</h1>
+      <div class="card">
+        <div class="camera">
+          <video id="video" muted playsinline></video>
+          <div class="viewfinder"></div>
+        </div>
+        <div class="actions">
+          <button id="startCamera">Démarrer la caméra</button>
+          <button id="stopCamera" class="secondary">Arrêter</button>
+        </div>
+        <p id="cameraStatus" class="status">Autorise la caméra pour scanner automatiquement.</p>
+      </div>
+
+      <div class="card">
+        <label for="manualCode"><strong>Saisie ou colis détecté</strong></label>
+        <div class="row" style="margin-top:8px">
+          <input id="manualCode" type="text" enterkeyhint="done" placeholder="Code-barres ou numéro">
+          <button id="saveCode">Enregistrer</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="row">
+          <strong>Historique</strong>
+          <button id="export" class="secondary">Exporter CSV</button>
+        </div>
+        <div id="history"></div>
+        <button id="clearHistory" class="danger" style="width:100%;margin-top:10px">Effacer l'historique</button>
+      </div>
+      <button id="lock" class="secondary" style="width:100%">Verrouiller</button>
+    </section>
+  </main>
+
+  <script>
+    const STORAGE_PIN = "parcelScanner.pin";
+    const STORAGE_ROWS = "parcelScanner.rows";
+    const auth = document.querySelector("#auth");
+    const app = document.querySelector("#app");
+    const pin = document.querySelector("#pin");
+    const pinButton = document.querySelector("#pinButton");
+    const authStatus = document.querySelector("#authStatus");
+    const video = document.querySelector("#video");
+    const cameraStatus = document.querySelector("#cameraStatus");
+    const manualCode = document.querySelector("#manualCode");
+    let stream = null;
+    let scanTimer = null;
+    let lastCode = "";
+    let lastReadAt = 0;
+
+    function rows() {
+      try { return JSON.parse(localStorage.getItem(STORAGE_ROWS) || "[]"); }
+      catch { return []; }
+    }
+    function renderHistory() {
+      const history = document.querySelector("#history");
+      const data = rows();
+      history.innerHTML = data.length ? data.map(row => `
+        <div class="entry"><span class="code">${escapeHtml(row.code)}</span><span class="time">${escapeHtml(row.time)}</span></div>
+      `).join("") : `<p style="color:#94a3b8">Aucun colis enregistré.</p>`;
+    }
+    function escapeHtml(value) {
+      return String(value).replace(/[&<>"']/g, char => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[char]));
+    }
+    function unlock() {
+      auth.classList.add("hidden");
+      app.classList.remove("hidden");
+      renderHistory();
+    }
+    pinButton.addEventListener("click", () => {
+      const value = pin.value.trim();
+      if (!/^\d{4,8}$/.test(value)) {
+        authStatus.textContent = "Choisis un code PIN de 4 à 8 chiffres.";
+        return;
+      }
+      const saved = localStorage.getItem(STORAGE_PIN);
+      if (!saved) {
+        localStorage.setItem(STORAGE_PIN, value);
+        unlock();
+      } else if (value === saved) {
+        unlock();
+      } else {
+        authStatus.textContent = "Code PIN incorrect.";
+        pin.select();
+      }
+    });
+    pin.addEventListener("keydown", event => { if (event.key === "Enter") pinButton.click(); });
+    document.querySelector("#lock").addEventListener("click", () => location.reload());
+
+    function saveCode(code) {
+      code = code.trim();
+      if (!code) return;
+      const data = rows();
+      data.unshift({ code, time: new Date().toLocaleString("fr-FR") });
+      localStorage.setItem(STORAGE_ROWS, JSON.stringify(data.slice(0, 500)));
+      manualCode.value = "";
+      renderHistory();
+      cameraStatus.textContent = `Enregistré : ${code}`;
+    }
+    document.querySelector("#saveCode").addEventListener("click", () => saveCode(manualCode.value));
+    manualCode.addEventListener("keydown", event => { if (event.key === "Enter") saveCode(manualCode.value); });
+
+    document.querySelector("#clearHistory").addEventListener("click", () => {
+      if (confirm("Effacer tous les colis enregistrés ?")) {
+        localStorage.removeItem(STORAGE_ROWS);
+        renderHistory();
+      }
+    });
+    document.querySelector("#export").addEventListener("click", () => {
+      const data = rows();
+      const csv = "Code,Date\n" + data.map(row => `"${String(row.code).replaceAll('"','""')}","${row.time}"`).join("\n");
+      const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "colis.csv";
+      link.click();
+      URL.revokeObjectURL(url);
+    });
+
+    async function startCamera() {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        cameraStatus.textContent = "Caméra indisponible : utilise HTTPS ou saisis le code manuellement.";
+        return;
+      }
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: "environment" } }, audio: false });
+        video.srcObject = stream;
+        await video.play();
+        cameraStatus.textContent = "Caméra active.";
+        scanCodes();
+      } catch (error) {
+        cameraStatus.textContent = "Accès caméra refusé ou impossible.";
+      }
+    }
+    function stopCamera() {
+      clearInterval(scanTimer);
+      scanTimer = null;
+      if (stream) stream.getTracks().forEach(track => track.stop());
+      stream = null;
+      video.srcObject = null;
+      cameraStatus.textContent = "Caméra arrêtée.";
+    }
+    async function scanCodes() {
+      if (!("BarcodeDetector" in window)) {
+        cameraStatus.textContent = "Scan automatique non supporté sur ce navigateur. Tu peux saisir le code.";
+        return;
+      }
+      const detector = new BarcodeDetector({ formats: ["code_128", "code_39", "ean_13", "ean_8", "upc_a", "upc_e", "qr_code"] });
+      scanTimer = setInterval(async () => {
+        if (!stream || video.readyState < 2) return;
+        try {
+          const found = await detector.detect(video);
+          if (!found.length) return;
+          const code = found[0].rawValue?.trim();
+          const now = Date.now();
+          if (code && (code !== lastCode || now - lastReadAt > 2500)) {
+            lastCode = code;
+            lastReadAt = now;
+            manualCode.value = code;
+            saveCode(code);
+          }
+        } catch {}
+      }, 350);
+    }
+    document.querySelector("#startCamera").addEventListener("click", startCamera);
+    document.querySelector("#stopCamera").addEventListener("click", stopCamera);
+
+    if ("serviceWorker" in navigator) navigator.serviceWorker.register("./sw.js").catch(() => {});
+  </script>
+</body>
+</html>
